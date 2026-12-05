@@ -70,6 +70,12 @@ public class GoInterfaceType extends GoType {
 	}
 
 	@Override
+	protected long getDescriptorTrailingDataSize() throws IOException {
+		return mhdr.getLen() *
+			programContext.getStructureMappingInfo(GoIMethod.class).getStructureLength();
+	}
+
+	@Override
 	public void additionalMarkup(MarkupSession session) throws IOException, CancelledException {
 		super.additionalMarkup(session);
 		mhdr.markupArray(getStructureLabel() + "_methods", getStructureNamespace(), GoIMethod.class,

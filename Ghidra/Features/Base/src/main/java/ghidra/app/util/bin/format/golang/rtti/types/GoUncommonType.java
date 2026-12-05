@@ -68,6 +68,13 @@ public class GoUncommonType {
 	}
 
 	/**
+	 * {@return the number of methods defined by the type}
+	 */
+	public int getMethodCount() {
+		return mcount;
+	}
+
+	/**
 	 * {@return a slice containing the methods defined by the type}
 	 */
 	public GoSlice getMethodsSlice() {

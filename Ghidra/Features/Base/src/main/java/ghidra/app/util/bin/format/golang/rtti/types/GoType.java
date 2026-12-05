@@ -126,6 +126,41 @@ public abstract class GoType implements StructureMarkup<GoType>, StructureVerifi
 	}
 
 	/**
+	 * Returns the size of this type's descriptor, which is the kind-specific type struct,
+	 * followed by the optional uncommon type struct, followed by any kind-specific trailing data
+	 * (see {@link #getDescriptorTrailingDataSize()}), followed by the uncommon type's method
+	 * array.
+	 * <p>
+	 * This mirrors the Go 1.27+ runtime's {@code abi.Type.DescriptorSize()} method, and is only
+	 * valid for type descriptors that were laid out by a Go 1.27+ linker.
+	 *
+	 * @return size of this type's descriptor, in bytes
+	 * @throws IOException if error reading
+	 */
+	public long getDescriptorSize() throws IOException {
+		long size = getOffsetEndOfFullType() - context.getStructureStart();
+		size += getDescriptorTrailingDataSize();
+		GoUncommonType ut = getUncommonType();
+		if (ut != null) {
+			size += ut.getMethodCount() *
+				programContext.getStructureMappingInfo(GoMethod.class).getStructureLength();
+		}
+		return size;
+	}
+
+	/**
+	 * Returns the size of the kind-specific data (for example, the elements of the fields slice
+	 * of a struct type) that the Go 1.27+ linker places directly after the type struct and its
+	 * optional uncommon type struct.
+	 *
+	 * @return size in bytes of the trailing data, 0 if this kind of type has none
+	 * @throws IOException if error reading
+	 */
+	protected long getDescriptorTrailingDataSize() throws IOException {
+		return 0;
+	}
+
+	/**
 	 * Returns the location of where this type object, and any known associated optional
 	 * structures ends.
 	 * 

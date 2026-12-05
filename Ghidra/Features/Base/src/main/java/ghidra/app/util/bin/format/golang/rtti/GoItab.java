@@ -80,6 +80,30 @@ public class GoItab implements StructureMarkup<GoItab> {
 	}
 
 	/**
+	 * Returns the size of this itab in memory, including its variable length function array.
+	 * <p>
+	 * This mirrors the Go 1.27+ runtime's {@code abi.ITab.Size()} method.
+	 *
+	 * @return size of this itab, in bytes
+	 * @throws IOException if error reading interface structure
+	 */
+	public long getItabSize() throws IOException {
+		long size = context.getStructureLength();
+		if (fun == 0) {
+			// fun[0] == 0 means the type doesn't implement the interface, and the fun array is
+			// not populated beyond its first element
+			return size;
+		}
+		GoInterfaceType iface = getInterfaceType();
+		if (iface == null) {
+			throw new IOException("Missing interface type for itab at %s"
+					.formatted(context.getStructureAddress()));
+		}
+		long methodCount = iface.getMethodsSlice().getLen();
+		return size + (methodCount - 1) * programContext.getPtrSize();
+	}
+
+	/**
 	 * {@return an artificial slice that contains the address of the functions that implement
 	 * the interface methods}
 	 * @throws IOException if error reading method info

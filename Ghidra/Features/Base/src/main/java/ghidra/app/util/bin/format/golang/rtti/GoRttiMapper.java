@@ -77,7 +77,7 @@ import ghidra.util.task.UnknownProgressWrappingTaskMonitor;
  * </ul>
  */
 public class GoRttiMapper extends DataTypeMapper implements DataTypeMapperContext {
-	public static final GoVerRange SUPPORTED_VERSIONS = GoVerRange.parse("1.15-1.26");
+	public static final GoVerRange SUPPORTED_VERSIONS = GoVerRange.parse("1.15-1.27");
 	public static final String FALLBACK_GOVER_OPTION = "Go version fallback";
 
 	private static final List<String> SYMBOL_SEARCH_PREFIXES = List.of("", "_" /* macho symbols */);
