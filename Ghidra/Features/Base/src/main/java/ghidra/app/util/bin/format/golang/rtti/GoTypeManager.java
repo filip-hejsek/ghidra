@@ -39,6 +39,8 @@ import ghidra.util.task.UnknownProgressWrappingTaskMonitor;
  * Manages all Go RTTI type info, along with their Ghidra data type equivs.
  */
 public class GoTypeManager {
+	private static final String EMPTY_IFACE_TYPENAME = "interface {}";
+
 	private static final Map<String, String> STATIC_GOTYPE_ALIASES = Map.of(
 		"byte", "uint8", // byte->uint8
 		"rune", "int32" // rune->int32
@@ -550,11 +552,23 @@ public class GoTypeManager {
 
 	private TypeRec convertIfaceDef(GoSymbolName typeName, GoInterfaceDef iface)
 			throws IOException {
-		TypeRec baseIface = findTypeRec("interface {}");
+		String name = typeName.asString();
+		if (EMPTY_IFACE_TYPENAME.equals(name)) {
+			// The binary's RTTI didn't define the empty interface (otherwise it would have been
+			// found in the typeNameIndex), and the api snapshot's definition of it is just
+			// a placeholder.  Looking up "interface {}" again would recurse endlessly, so create
+			// it from the runtime's empty interface struct instead.
+			DataType efaceDT = findDataType("runtime.eface");
+			if (efaceDT == null) {
+				throw new IOException("Missing type info for base interface {}");
+			}
+			return newTypeRecFromDT(name,
+				new TypedefDataType(getCP(typeName), name, efaceDT, dtm));
+		}
+		TypeRec baseIface = findTypeRec(EMPTY_IFACE_TYPENAME);
 		if (baseIface == null) {
 			throw new IOException("Missing type info for base interface {}");
 		}
-		String name = typeName.asString();
 		if (baseIface.name.equals(name)) {
 			return baseIface;
 		}
