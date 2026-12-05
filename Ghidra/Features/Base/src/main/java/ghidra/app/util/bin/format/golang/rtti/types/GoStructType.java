@@ -87,6 +87,12 @@ public class GoStructType extends GoType {
 	}
 
 	@Override
+	protected long getDescriptorTrailingDataSize() throws IOException {
+		return fields.getLen() *
+			programContext.getStructureMappingInfo(GoStructField.class).getStructureLength();
+	}
+
+	@Override
 	public void additionalMarkup(MarkupSession session) throws IOException, CancelledException {
 		super.additionalMarkup(session);
 		fields.markupArray(getStructureLabel() + "_fields", getStructureNamespace(),

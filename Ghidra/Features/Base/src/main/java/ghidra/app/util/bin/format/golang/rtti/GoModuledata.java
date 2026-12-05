@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.util.*;
 
 import ghidra.app.util.bin.BinaryReader;
+import ghidra.app.util.bin.format.golang.rtti.types.GoType;
 import ghidra.app.util.bin.format.golang.structmapping.*;
 import ghidra.program.model.address.*;
 import ghidra.program.model.data.*;
@@ -27,6 +28,7 @@ import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.symbol.Symbol;
 import ghidra.util.Msg;
+import ghidra.util.NumericUtilities;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 
@@ -99,8 +101,17 @@ public class GoModuledata implements StructureMarkup<GoModuledata> {
 	@FieldMapping(fieldName = "types")
 	private long typesOffset;
 
+	@FieldMapping(presentWhen = "1.27+")
+	private long typedesclen; // length of the typelink type descriptors, relative to types
+
 	@FieldMapping(fieldName = "etypes")
 	private long typesEndOffset;
+
+	@FieldMapping(presentWhen = "1.27+")
+	private long itaboffset; // offset of the itabs, relative to types
+
+	@FieldMapping(presentWhen = "1.27+")
+	private long itabsize; // length of the itabs
 
 	@FieldMapping(optional = true)
 	private long gofunc;
@@ -108,11 +119,11 @@ public class GoModuledata implements StructureMarkup<GoModuledata> {
 	@FieldMapping
 	private long end;
 
-	@FieldMapping(fieldName = "typelinks")
-	private GoSlice typeLinks;
+	@FieldMapping(fieldName = "typelinks", presentWhen = "-1.26")
+	private GoSlice typeLinks; // []int32, offsets from types.  Not present in 1.27+
 
-	@FieldMapping
-	private GoSlice itablinks; // []*runtime.itab (array of pointers to runtime.tab)
+	@FieldMapping(presentWhen = "-1.26")
+	private GoSlice itablinks; // []*runtime.itab (array of pointers to runtime.tab).  Not present in 1.27+
 
 	@FieldMapping
 	private GoSlice textsectmap;	// []runtime.textsect, symbol runtime.textsectionmap also points
@@ -249,15 +260,32 @@ public class GoModuledata implements StructureMarkup<GoModuledata> {
 			return false;
 		}
 
-		MemoryBlock typelinkBlock = programContext.getGoSection("typelink");
-		if (typelinkBlock != null &&
-			typelinkBlock.getStart().getOffset() != typeLinks.getArrayOffset()) {
-			return false;
+		if (typeLinks != null) {
+			MemoryBlock typelinkBlock = programContext.getGoSection("typelink");
+			if (typelinkBlock != null &&
+				typelinkBlock.getStart().getOffset() != typeLinks.getArrayOffset()) {
+				return false;
+			}
+			// the typelinks slice is static and should be allocated with len == cap
+			if (!typeLinks.isFull()) {
+				return false;
+			}
+		}
+		else {
+			// Go 1.27+: the type descriptors and itabs are located via offsets/lengths relative
+			// to the types field, and must fit within types..etypes
+			long typesLen = typesEndOffset - typesOffset;
+			if (Long.compareUnsigned(typesOffset, typesEndOffset) > 0 ||
+				Long.compareUnsigned(typedesclen, typesLen) > 0 ||
+				Long.compareUnsigned(itaboffset, typesLen) > 0 ||
+				Long.compareUnsigned(itabsize, typesLen - itaboffset) > 0) {
+				return false;
+			}
 		}
 
-		// all these static slices should be allocated with len == cap.  If not true, fail.
-		if (!typeLinks.isFull() || !filetab.isFull() || (pctab != null && !pctab.isFull()) ||
-			!pclntable.isFull() || !ftab.isFull()) {
+		// the remaining static slices should also be allocated with len == cap.  If not, fail.
+		if (!filetab.isFull() || (pctab != null && !pctab.isFull()) || !pclntable.isFull() ||
+			!ftab.isFull()) {
 			return false;
 		}
 
@@ -332,11 +360,15 @@ public class GoModuledata implements StructureMarkup<GoModuledata> {
 	@Override
 	public void additionalMarkup(MarkupSession session) throws IOException, CancelledException {
 		GoTypeManager goTypes = programContext.getGoTypes();
-		typeLinks.markupArray("moduledata.typeLinks", null, goTypes.getDataType("int32"), false,
-			session);
-		typeLinks.markupElementReferences(4, getTypeList(), session);
+		if (typeLinks != null) {
+			typeLinks.markupArray("moduledata.typeLinks", null, goTypes.getDataType("int32"),
+				false, session);
+			typeLinks.markupElementReferences(4, getTypeList(), session);
+		}
 
-		itablinks.markupArray("moduledata.itablinks", null, GoItab.class, true, session);
+		if (itablinks != null) {
+			itablinks.markupArray("moduledata.itablinks", null, GoItab.class, true, session);
+		}
 
 		if (funcnametab != null) {
 			markupStringTable(funcnametab.getArrayAddress(), funcnametab.getLen(), session);
@@ -359,6 +391,10 @@ public class GoModuledata implements StructureMarkup<GoModuledata> {
 	 */
 	@Markup
 	public List<GoItab> getItabs() throws IOException {
+		if (itablinks == null) {
+			return getItabsFromTypesRegion();
+		}
+
 		List<GoItab> result = new ArrayList<>();
 
 		long[] itabAddrs = itablinks.readUIntList(programContext.getPtrSize());
@@ -367,6 +403,30 @@ public class GoModuledata implements StructureMarkup<GoModuledata> {
 			result.add(itab);
 		}
 
+		return result;
+	}
+
+	/**
+	 * Returns the itabs found by walking the itab region (located inside the types region) of a
+	 * Go 1.27+ module, mirroring the Go runtime's {@code addModuleItabs()} function.
+	 * 
+	 * @return list of {@link GoItab}s
+	 * @throws IOException if error reading data
+	 */
+	private List<GoItab> getItabsFromTypesRegion() throws IOException {
+		List<GoItab> result = new ArrayList<>();
+		long itabOffset = typesOffset + itaboffset;
+		long itabEnd = itabOffset + itabsize;
+		while (Long.compareUnsigned(itabOffset, itabEnd) < 0) {
+			GoItab itab = programContext.readStructure(GoItab.class, itabOffset);
+			result.add(itab);
+			long itabSize = itab.getItabSize();
+			if (itabSize <= 0) {
+				throw new IOException("Invalid Go itab at %s".formatted(
+					programContext.getDataAddress(itabOffset)));
+			}
+			itabOffset += itabSize;
+		}
 		return result;
 	}
 
@@ -396,11 +456,55 @@ public class GoModuledata implements StructureMarkup<GoModuledata> {
 	 * @throws IOException if error reading data 
 	 */
 	public List<Address> getTypeList() throws IOException {
+		if (typeLinks == null) {
+			return getTypeListFromTypesRegion();
+		}
 		long[] typeOffsets = typeLinks.readUIntList(4 /* always sizeof(int32) */);
 		Address typesBaseAddr = programContext.getDataAddress(typesOffset);
 		List<Address> result = Arrays.stream(typeOffsets)
 				.mapToObj(offset -> typesBaseAddr.add(offset))
 				.toList();
+		return result;
+	}
+
+	/**
+	 * Returns the locations of the type descriptors that would have been referenced by the
+	 * typelinks slice in previous Go versions, found by walking the type descriptors of a Go 1.27+
+	 * module, mirroring the Go runtime's {@code moduleTypelinks()} function.
+	 * 
+	 * @return list of locations of types
+	 * @throws IOException if error reading data
+	 */
+	private List<Address> getTypeListFromTypesRegion() throws IOException {
+		GoTypeManager goTypes = programContext.getGoTypes();
+		int ptrSize = programContext.getPtrSize();
+		List<Address> result = new ArrayList<>();
+
+		// The first type descriptor is located after a ptrSize'd gap at the start of the types
+		// region (see Go's runtime/type.go moduleTypelinks())
+		long typeOffset = typesOffset + ptrSize;
+		long typeDescEnd = typesOffset + typedesclen;
+		while (Long.compareUnsigned(typeOffset, typeDescEnd) < 0) {
+			typeOffset = NumericUtilities.getUnsignedAlignedValue(typeOffset, ptrSize);
+			Address typeAddr = programContext.getDataAddress(typeOffset);
+			GoType goType;
+			try {
+				goType = goTypes.getType(typeOffset);
+			}
+			catch (IOException e) {
+				goType = null;
+			}
+			long descSize = goType != null ? goType.getDescriptorSize() : 0;
+			if (descSize <= 0) {
+				// can't continue walking the type descriptors without knowing the size of 
+				// this one
+				Msg.warn(this, "Failed to read Go type descriptor at %s, %d types found so far"
+						.formatted(typeAddr, result.size()));
+				break;
+			}
+			result.add(typeAddr);
+			typeOffset += descSize;
+		}
 		return result;
 	}
 

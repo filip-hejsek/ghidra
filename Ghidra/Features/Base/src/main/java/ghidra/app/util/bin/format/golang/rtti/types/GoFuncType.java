@@ -86,6 +86,12 @@ public class GoFuncType extends GoType {
 		return inCount + (outCount & 0x7fff);
 	}
 
+	@Override
+	protected long getDescriptorTrailingDataSize() throws IOException {
+		// the param type pointer array 
+		return (long) getParamCount() * programContext.getPtrSize();
+	}
+
 	private List<Address> getParamTypeAddrs() throws IOException {
 		GoSlice slice = getParamListSlice();
 		long[] typeOffsets = slice.readUIntList(programContext.getPtrSize());
