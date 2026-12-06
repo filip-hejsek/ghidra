@@ -1210,6 +1210,8 @@ public class GolangSymbolAnalyzer extends AbstractAnalyzer {
 						.map(ref -> new CallSiteInfo(ref,
 							funcMgr.getFunctionContaining(ref.getFromAddress()), func, paramReg,
 							rfi.returnTypeMapper))
+						// skip callsites in code that isn't part of a function
+						.filter(csi -> csi.callingFunc != null)
 						.forEach(consumer.andThen(_unused -> {
 							monitor.incrementProgress();
 							totalCallsiteCount++;
