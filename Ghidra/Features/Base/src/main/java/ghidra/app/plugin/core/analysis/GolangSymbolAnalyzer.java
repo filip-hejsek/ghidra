@@ -284,7 +284,9 @@ public class GolangSymbolAnalyzer extends AbstractAnalyzer {
 					functionSignatureFromMethod++;
 				}
 
-				if (funcdata.getFlags().isEmpty()) {
+				// Don't touch the signature of a thunk: updating it would modify the
+				// thunked function instead (which gets its own fixup if it is a Go func)
+				if (funcdata.getFlags().isEmpty() && !func.isThunk()) {
 					GoFunctionFixup ff = new GoFunctionFixup(func, funcDefResult.funcDef(),
 						goBinary.getDefaultCallingConventionName(), goBinary.newStorageAllocator());
 
