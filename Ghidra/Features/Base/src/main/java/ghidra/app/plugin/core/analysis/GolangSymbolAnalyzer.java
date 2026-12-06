@@ -29,6 +29,7 @@ import java.util.regex.Pattern;
 
 import generic.jar.ResourceFile;
 import ghidra.app.cmd.comments.SetCommentCmd;
+import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.services.*;
 import ghidra.app.util.MemoryBlockUtils;
 import ghidra.app.util.bin.format.golang.*;
@@ -42,6 +43,7 @@ import ghidra.app.util.viewer.field.AddressAnnotatedStringHandler;
 import ghidra.framework.cmd.BackgroundCommand;
 import ghidra.framework.options.Options;
 import ghidra.framework.store.LockException;
+import ghidra.program.database.function.OverlappingFunctionException;
 import ghidra.program.model.address.*;
 import ghidra.program.model.block.CodeBlock;
 import ghidra.program.model.block.MultEntSubModel;
@@ -235,7 +237,13 @@ public class GolangSymbolAnalyzer extends AbstractAnalyzer {
 
 			// NOTE: DWARF may have applied function signature with IMPORTED source type but
 			// this analyzer must apply more details
+			Function splitFunc = removeFromContainingFunction(funcdata);
 			Function func = markupSession.createFunctionIfMissing(funcname, funcns, funcAddr);
+			if (splitFunc != null) {
+				// recalc the bodies of both functions now that they are separate
+				CreateFunctionCmd.fixupFunctionBody(program, splitFunc, monitor);
+				CreateFunctionCmd.fixupFunctionBody(program, func, monitor);
+			}
 			if (func == null ||
 				func.getSignatureSource().isHigherPriorityThan(SourceType.IMPORTED)) {
 				continue;
@@ -493,6 +501,42 @@ public class GolangSymbolAnalyzer extends AbstractAnalyzer {
 			}
 		}
 
+	}
+
+	/**
+	 * If code was disassembled before this analyzer ran, an existing function's body may have
+	 * swallowed the entry point of a Go function (for example, a func that tail-calls into
+	 * code that is really a separate function, like runtime.memequal jumping to memeqbody).
+	 * Removes the Go function's address range from the containing function, so that a
+	 * function can be created at the Go function's entry point.
+	 *
+	 * @param funcdata Go function info
+	 * @return the existing function whose body was reduced, or null if nothing was changed
+	 */
+	private Function removeFromContainingFunction(GoFuncData funcdata) {
+		Address funcAddr = funcdata.getFuncAddress();
+		FunctionManager funcMgr = program.getFunctionManager();
+		if (funcMgr.getFunctionAt(funcAddr) != null) {
+			return null;
+		}
+		Function containingFunc = funcMgr.getFunctionContaining(funcAddr);
+		if (containingFunc == null) {
+			return null;
+		}
+		AddressSetView newBody =
+			containingFunc.getBody().subtract(new AddressSet(funcdata.getBody()));
+		if (!newBody.contains(containingFunc.getEntryPoint())) {
+			// the existing function starts inside the Go function, leave it alone
+			return null;
+		}
+		try {
+			containingFunc.setBody(newBody);
+			return containingFunc;
+		}
+		catch (OverlappingFunctionException e) {
+			// can't happen, the body only got smaller
+			return null;
+		}
 	}
 
 	private Set<String> readNoReturnFuncNames() {
