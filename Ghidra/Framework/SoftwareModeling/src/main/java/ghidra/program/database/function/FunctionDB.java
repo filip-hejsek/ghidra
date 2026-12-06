@@ -774,7 +774,7 @@ public class FunctionDB extends DbObject implements Function {
 		try (Closeable c = lock.read()) {
 			refreshIfNeeded();
 			if (thunkedFunction != null) {
-				return thunkedFunction.getParameterCount();
+				return thunkedFunction.getAutoParameterCount();
 			}
 			return getFunctionVariables().getAutoParamCount();
 		}
@@ -990,6 +990,10 @@ public class FunctionDB extends DbObject implements Function {
 			refreshIfNeeded();
 			if (ordinal == Parameter.RETURN_ORIDINAL) {
 				return getReturn();
+			}
+			if (thunkedFunction != null) {
+				Parameter parameter = thunkedFunction.getParameter(ordinal);
+				return parameter != null ? adjustThunkThisParameter(parameter) : null;
 			}
 			return getFunctionVariables().getParameter(ordinal);
 		}
