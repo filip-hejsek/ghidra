@@ -29,6 +29,8 @@ import java.util.regex.Pattern;
 
 import generic.jar.ResourceFile;
 import ghidra.app.cmd.comments.SetCommentCmd;
+import ghidra.app.cmd.disassemble.DisassembleCommand;
+import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.services.*;
 import ghidra.app.util.MemoryBlockUtils;
 import ghidra.app.util.bin.format.golang.*;
@@ -42,6 +44,7 @@ import ghidra.app.util.viewer.field.AddressAnnotatedStringHandler;
 import ghidra.framework.cmd.BackgroundCommand;
 import ghidra.framework.options.Options;
 import ghidra.framework.store.LockException;
+import ghidra.program.database.function.OverlappingFunctionException;
 import ghidra.program.model.address.*;
 import ghidra.program.model.block.CodeBlock;
 import ghidra.program.model.block.MultEntSubModel;
@@ -78,6 +81,8 @@ public class GolangSymbolAnalyzer extends AbstractAnalyzer {
 	private static final AnalysisPriority FIX_CLOSURES_PRIORITY = PROP_RTTI_PRIORITY.after();
 	static final AnalysisPriority STRINGS_PRIORITY = FIX_CLOSURES_PRIORITY.after();
 	private static final AnalysisPriority FIX_GCWRITEBARRIER_PRIORITY = STRINGS_PRIORITY.after();
+	private static final AnalysisPriority FIX_DEFERRETURN_PRIORITY =
+		FIX_GCWRITEBARRIER_PRIORITY.after();
 
 	private final static String NAME = "Golang Symbols";
 	private final static String DESCRIPTION = """
@@ -173,6 +178,11 @@ public class GolangSymbolAnalyzer extends AbstractAnalyzer {
 				Msg.info(this, "Go symbol analyzer: scheduling gcWriteBarrier flag fixup");
 				aam.schedule(new FixGcWriteBarrierFlagBackgroundCommand(goBinary, markupSession),
 					FIX_GCWRITEBARRIER_PRIORITY.priority());
+			}
+			if (analyzerOptions.fixupDeferreturn) {
+				Msg.info(this, "Go symbol analyzer: scheduling deferreturn code fixup");
+				aam.schedule(new FixDeferreturnBackgroundCommand(goBinary),
+					FIX_DEFERRETURN_PRIORITY.priority());
 			}
 
 			program.getOptions(Program.PROGRAM_INFO).setBoolean(ANALYZED_FLAG_OPTION_NAME, true);
@@ -672,6 +682,116 @@ public class GolangSymbolAnalyzer extends AbstractAnalyzer {
 			return new AddressSet(func.getBody());
 		}
 
+	}
+
+	//--------------------------------------------------------------------------------------------
+	/**
+	 * Adds the code at each Go function's deferreturn address to the function's body.
+	 * <p>
+	 * When a deferred call recovers from a panic, the Go runtime resumes the function at the
+	 * address recorded in the function's {@code _func.deferreturn} field: a call to
+	 * runtime.deferreturn followed by the function's return sequence.  Nothing in the function
+	 * branches to this code (for open-coded defers it is a separate exit block, for other defers
+	 * the edge to it is a fake one that produces no instruction), so following the function's
+	 * flow never reaches it and it is otherwise left outside of any function.
+	 * <p>
+	 * Runs late in analysis, since anything that recomputes a function's body from its flow
+	 * (for example, switch recovery) drops the code again.
+	 */
+	private static class FixDeferreturnBackgroundCommand extends BackgroundCommand<Program> {
+		private static final String DEFERRETURN_COMMENT =
+			"Go runtime resumes here when a deferred call recovers from a panic";
+
+		private GoRttiMapper goBinary;
+
+		public FixDeferreturnBackgroundCommand(GoRttiMapper goBinary) {
+			super("Golang deferreturn code fixup (deferred)", true, true, false);
+			this.goBinary = goBinary;
+		}
+
+		@Override
+		public boolean applyTo(Program program, TaskMonitor monitor) {
+			if (!goBinary.getProgram().equals(program)) {
+				throw new AssertionError();
+			}
+			List<GoFuncData> funcs = goBinary.getAllFunctions();
+			int fixedCount = 0;
+			monitor.initialize(funcs.size(), "Adding Go deferreturn code to functions");
+			try {
+				for (GoFuncData funcdata : funcs) {
+					monitor.increment();
+					if (addDeferreturnCode(program, funcdata, monitor)) {
+						fixedCount++;
+					}
+				}
+			}
+			catch (CancelledException e) {
+				return false;
+			}
+			Msg.info(GolangSymbolAnalyzer.class,
+				"Go deferreturn code added to functions: %d".formatted(fixedCount));
+			return true;
+		}
+
+		private boolean addDeferreturnCode(Program program, GoFuncData funcdata,
+				TaskMonitor monitor) throws CancelledException {
+			Address deferreturnAddr = funcdata.getDeferreturnAddress();
+			Function func = funcdata.getFunction();
+			if (deferreturnAddr == null || func == null || func.isThunk() ||
+				func.getBody().contains(deferreturnAddr)) {
+				return false;
+			}
+			FunctionManager funcMgr = program.getFunctionManager();
+			Listing listing = program.getListing();
+			AddressSet goFuncRange = new AddressSet(funcdata.getBody());
+			if (!goFuncRange.contains(deferreturnAddr) ||
+				funcMgr.getFunctionContaining(deferreturnAddr) != null) {
+				return false;
+			}
+
+			if (listing.getInstructionAt(deferreturnAddr) == null) {
+				if (!listing.isUndefined(deferreturnAddr, deferreturnAddr)) {
+					return false;
+				}
+				new DisassembleCommand(deferreturnAddr, goFuncRange, true).applyTo(program,
+					monitor);
+				if (listing.getInstructionAt(deferreturnAddr) == null) {
+					return false;
+				}
+			}
+
+			// the deferreturn code is the flow from the deferreturn address, minus anything that
+			// is outside of the Go function or belongs to another function
+			AddressSet deferreturnCode = new AddressSet(
+				CreateFunctionCmd.getFunctionBody(program, deferreturnAddr, false, monitor)
+						.intersect(goFuncRange));
+			for (Iterator<Function> it =
+				funcMgr.getFunctionsOverlapping(deferreturnCode); it.hasNext();) {
+				Function otherFunc = it.next();
+				if (!otherFunc.equals(func)) {
+					deferreturnCode.delete(otherFunc.getBody());
+				}
+			}
+			if (!deferreturnCode.contains(deferreturnAddr)) {
+				return false;
+			}
+
+			try {
+				func.setBody(func.getBody().union(deferreturnCode));
+			}
+			catch (OverlappingFunctionException e) {
+				// shouldn't happen, other functions' bodies were removed
+				Msg.warn(GolangSymbolAnalyzer.class, "Failed to add deferreturn code at %s to %s"
+						.formatted(deferreturnAddr, func.getName()));
+				return false;
+			}
+
+			CodeUnit cu = listing.getCodeUnitAt(deferreturnAddr);
+			if (cu != null && cu.getComment(CommentType.PRE) == null) {
+				cu.setComment(CommentType.PRE, DEFERRETURN_COMMENT);
+			}
+			return true;
+		}
 	}
 
 	//--------------------------------------------------------------------------------------------
@@ -1308,6 +1428,15 @@ public class GolangSymbolAnalyzer extends AbstractAnalyzer {
 
 		public boolean fixupGcWriteBarrierFlag = true;
 
+		static final String FIXUP_DEFERRETURN_OPTIONNAME = "Fixup deferreturn Code";
+		static final String FIXUP_DEFERRETURN_DESC = """
+				Add the code that the Go runtime resumes at when a deferred call recovers from a \
+				panic (the runtime.deferreturn call recorded in the function's metadata) to the \
+				function's body.  Nothing branches to this code, so it is otherwise left outside \
+				of the function.""";
+
+		boolean fixupDeferreturn = true;
+
 		static final String FALLBACK_GOVER_OPTIONNAME = "Fallback Go Version";
 		static final String FALLBACK_GOVER_DESC = """
 				Go version (or range) to use if the Go metadata has been obfuscated.
@@ -1326,6 +1455,8 @@ public class GolangSymbolAnalyzer extends AbstractAnalyzer {
 				null, FIXUP_GCWRITEBARRIER_FUNCS_DESC);
 			options.registerOption(FIXUP_GCWRITEBARRIER_FLAG_OPTIONNAME, fixupGcWriteBarrierFlag,
 				null, FIXUP_GCWRITEBARRIER_FLAG_DESC);
+			options.registerOption(FIXUP_DEFERRETURN_OPTIONNAME, fixupDeferreturn, null,
+				FIXUP_DEFERRETURN_DESC);
 			options.registerOption(FALLBACK_GOVER_OPTIONNAME, "", null, FALLBACK_GOVER_DESC);
 		}
 
@@ -1343,6 +1474,8 @@ public class GolangSymbolAnalyzer extends AbstractAnalyzer {
 			fixupGcWriteBarrierFlag =
 				options.getBoolean(GolangAnalyzerOptions.FIXUP_GCWRITEBARRIER_FLAG_OPTIONNAME,
 					fixupGcWriteBarrierFlag);
+			fixupDeferreturn = options.getBoolean(
+				GolangAnalyzerOptions.FIXUP_DEFERRETURN_OPTIONNAME, fixupDeferreturn);
 			fallbackGoVer = options.getString(FALLBACK_GOVER_OPTIONNAME, "");
 		}
 
