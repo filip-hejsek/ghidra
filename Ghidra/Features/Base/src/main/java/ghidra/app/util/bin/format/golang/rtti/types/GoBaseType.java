@@ -21,6 +21,8 @@ import java.util.Set;
 import ghidra.app.util.bin.format.golang.rtti.GoName;
 import ghidra.app.util.bin.format.golang.rtti.GoRttiMapper;
 import ghidra.app.util.bin.format.golang.structmapping.*;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.data.*;
 
 /**
  * Represents the fundamental Go rtti type information.
@@ -59,6 +61,9 @@ public class GoBaseType implements StructureVerifier {
 	@FieldMapping(fieldName = {"kind", "Kind_"})
 	@EOLComment
 	private int kind;
+
+	@FieldMapping(fieldName = {"gcdata", "GCData"})
+	private long gcdata;
 
 	@FieldMapping
 	@MarkupReference("getGoName")
@@ -144,6 +149,53 @@ public class GoBaseType implements StructureVerifier {
 	@Markup
 	public GoType getPtrToThis() throws IOException {
 		return programContext.getGoTypes().resolveTypeOff(context.getStructureStart(), ptrToThis);
+	}
+
+	/**
+	 * Marks up the GC pointer info that this type's gcdata field points to, so that other
+	 * analyzers don't misinterpret it (for example, an 8 byte pointer bitmask that happens to
+	 * look like an address being turned into a pointer).
+	 * <p>
+	 * Depending on the type and the Go version, gcdata points to one of:
+	 * <ul>
+	 * <li>a pointer bitmask, 1 bit per pointer-sized word of the type's ptrdata
+	 * <li>a GC program (if the kind's GC_PROG flag is set, before Go 1.24): a uint32 length
+	 * followed by the program
+	 * <li>a pointer-sized slot, initially nil, that the runtime fills with a pointer to a bitmask
+	 * it builds when needed (if the GCMaskOnDemand flag is set, Go 1.24+)
+	 * </ul>
+	 * 
+	 * @param session {@link MarkupSession}
+	 * @throws IOException if error reading or marking up
+	 */
+	public void markupGCData(MarkupSession session) throws IOException {
+		if (gcdata == 0 || ptrdata == 0) {
+			return;
+		}
+		Address addr = programContext.getDataAddress(gcdata);
+		if (!programContext.getProgram().getMemory().contains(addr)) {
+			return;
+		}
+		DataTypeManager dtm = programContext.getDTM();
+		if (GoTypeFlag.GCMaskOnDemand.isSet(tflag, programContext.getGoVer())) {
+			session.markupAddressIfUndefined(addr,
+				dtm.getPointer(AbstractIntegerDataType.getUnsignedDataType(1, dtm)));
+		}
+		else if ((kind & GoKind.GC_PROG) != 0) {
+			long progLen = programContext.getReader(gcdata).readNextUnsignedInt();
+			session.markupAddressIfUndefined(addr,
+				AbstractIntegerDataType.getUnsignedDataType(4, dtm));
+			if (progLen > 0) {
+				session.markupAddressIfUndefined(addr.add(4),
+					new ArrayDataType(ByteDataType.dataType, (int) progLen, 1, dtm));
+			}
+		}
+		else {
+			long ptrWords = ptrdata / programContext.getPtrSize();
+			int maskLen = (int) ((ptrWords + 7) / 8);
+			session.markupAddressIfUndefined(addr,
+				new ArrayDataType(ByteDataType.dataType, maskLen, 1, dtm));
+		}
 	}
 
 	@Override

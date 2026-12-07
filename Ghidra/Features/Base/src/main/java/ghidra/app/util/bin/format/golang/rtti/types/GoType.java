@@ -188,6 +188,7 @@ public abstract class GoType implements StructureMarkup<GoType>, StructureVerifi
 
 	@Override
 	public void additionalMarkup(MarkupSession session) throws IOException, CancelledException {
+		typ.markupGCData(session);
 		GoUncommonType ut = getUncommonType();
 		if (ut != null) {
 			GoSlice slice = ut.getMethodsSlice();
